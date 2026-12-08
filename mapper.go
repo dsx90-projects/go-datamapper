@@ -1,113 +1,171 @@
 package datamapper
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
+
+	sq "github.com/Masterminds/squirrel"
 )
 
-// Mapper интерфейс для DataMapper паттерна
+// Mapper — контракт домена, не привязанный к хранилищу: его могут
+// реализовать и SQL-мапперы, и мапперы поверх не-SQL баз (Mongo и т.п.)
 type Mapper[T any] interface {
-	FindByID(id uint) (*T, error)
-	FindAll() ([]T, error)
-	FindWhere(query string, args ...interface{}) ([]T, error)
-	Insert(entity *T) error
-	Update(entity *T) error
-	Delete(id uint) error
+	FindByID(ctx context.Context, id uint) (*T, error)
+	FindAll(ctx context.Context) ([]T, error)
+	Insert(ctx context.Context, entity *T) error
+	Update(ctx context.Context, entity *T) error
+	Delete(ctx context.Context, id uint) error
 	GetTableName() string
 }
 
-// BaseMapper базовая реализация маппера
+// BaseMapper — SQL-реализация Mapper[T] поверх Store. Весь SQL
+// генерирует билдер squirrel с плейсхолдерами диалекта Store;
+// выполнение идёт через Executor, поэтому маппер автоматически
+// работает и вне транзакции, и внутри WithinTx.
 type BaseMapper[T any] struct {
-	db     *sql.DB
-	table  string
-	idMap  *IdentityMap
+	store *Store
+	table string
 }
 
-// NewBaseMapper создает новый базовый маппер
-func NewBaseMapper[T any](db *sql.DB, table string, idMap *IdentityMap) *BaseMapper[T] {
-	return &BaseMapper[T]{
-		db:    db,
-		table: table,
-		idMap: idMap,
-	}
+// NewBaseMapper создает маппер для таблицы table на хранилище store
+func NewBaseMapper[T any](store *Store, table string) *BaseMapper[T] {
+	return &BaseMapper[T]{store: store, table: table}
 }
+
+// Store возвращает хранилище, на котором создан маппер
+func (m *BaseMapper[T]) Store() *Store { return m.store }
+
+// IDMap возвращает общий IdentityMap хранилища — чтобы доменные методы
+// могли инвалидировать кэш после прямых UPDATE/DELETE
+func (m *BaseMapper[T]) IDMap() *IdentityMap { return m.store.IDMap() }
+
+// Executor возвращает исполнитель с учётом транзакции из ctx —
+// для предметных запросов доменных мапперов
+func (m *BaseMapper[T]) Executor(ctx context.Context) Executor {
+	return m.store.Executor(ctx)
+}
+
+// GetTableName возвращает имя таблицы
+func (m *BaseMapper[T]) GetTableName() string { return m.table }
+
+// --- коннектор к билдеру: каждый конструктор сразу получает диалект ---
+
+func (m *BaseMapper[T]) selectB(cols ...string) sq.SelectBuilder {
+	return sq.Select(cols...).From(m.table).
+		PlaceholderFormat(m.store.Dialect().PlaceholderFormat())
+}
+
+func (m *BaseMapper[T]) insertB() sq.InsertBuilder {
+	return sq.Insert(m.table).
+		PlaceholderFormat(m.store.Dialect().PlaceholderFormat())
+}
+
+func (m *BaseMapper[T]) updateB() sq.UpdateBuilder {
+	return sq.Update(m.table).
+		PlaceholderFormat(m.store.Dialect().PlaceholderFormat())
+}
+
+func (m *BaseMapper[T]) deleteB() sq.DeleteBuilder {
+	return sq.Delete(m.table).
+		PlaceholderFormat(m.store.Dialect().PlaceholderFormat())
+}
+
+// --- CRUD ---
 
 // FindByID находит сущность по ID с использованием Identity Map
-func (m *BaseMapper[T]) FindByID(id uint) (*T, error) {
+func (m *BaseMapper[T]) FindByID(ctx context.Context, id uint) (*T, error) {
 	// Проверяем в Identity Map
-	if cached, found := m.idMap.Get(m.table, id); found {
+	if cached, found := m.IDMap().Get(m.table, id); found {
 		if entity, ok := cached.(*T); ok {
 			return entity, nil
 		}
 	}
 
 	var entity T
-	query := fmt.Sprintf("SELECT * FROM %s WHERE id = $1", m.table)
-	err := m.db.QueryRow(query, id).Scan(m.getFields(&entity)...)
+	query, args, err := m.selectB("*").Where(sq.Eq{"id": id}).ToSql()
 	if err != nil {
-		if err == sql.ErrNoRows {
+		return nil, err
+	}
+
+	rows, err := m.Executor(ctx).QueryContext(ctx, query, args...)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("entity not found")
 		}
 		return nil, err
 	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("entity not found")
+	}
+	fields := structColumns(reflect.TypeOf((*T)(nil)).Elem())
+	if err := rows.Scan(scanDestinations(reflect.ValueOf(&entity).Elem(), fields, columnNames(rows))...); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	// Сохраняем в Identity Map
-	m.idMap.Set(m.table, id, &entity)
+	m.IDMap().Set(m.table, id, &entity)
 	return &entity, nil
 }
 
 // FindAll находит все сущности
-func (m *BaseMapper[T]) FindAll() ([]T, error) {
-	query := fmt.Sprintf("SELECT * FROM %s", m.table)
-	rows, err := m.db.Query(query)
+func (m *BaseMapper[T]) FindAll(ctx context.Context) ([]T, error) {
+	query, args, err := m.selectB("*").ToSql()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := m.Executor(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var entities []T
-	for rows.Next() {
-		var entity T
-		err := rows.Scan(m.getFields(&entity)...)
-		if err != nil {
-			return nil, err
-		}
-		entities = append(entities, entity)
-	}
-
-	return entities, nil
+	return m.scanRows(rows)
 }
 
-// FindWhere находит сущности по условию
-func (m *BaseMapper[T]) FindWhere(query string, args ...interface{}) ([]T, error) {
-	fullQuery := fmt.Sprintf("SELECT * FROM %s WHERE %s", m.table, query)
-	rows, err := m.db.Query(fullQuery, args...)
+// FindWhere находит сущности по условию. Условие пишется с плейсхолдерами
+// ? — диалект сам разложит их по номерам; «сырой» SQL, как и текст
+// условия, привязан к диалекту проекта. Для составных запросов
+// используйте Query()
+func (m *BaseMapper[T]) FindWhere(ctx context.Context, query string, args ...interface{}) ([]T, error) {
+	if err := checkPlaceholders(query, args); err != nil {
+		return nil, err
+	}
+	sqlStr, sqlArgs, err := m.selectB("*").Where(sq.Expr(query, args...)).ToSql()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := m.Executor(ctx).QueryContext(ctx, sqlStr, sqlArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var entities []T
-	for rows.Next() {
-		var entity T
-		err := rows.Scan(m.getFields(&entity)...)
-		if err != nil {
-			return nil, err
-		}
-		entities = append(entities, entity)
-	}
-
-	return entities, nil
+	return m.scanRows(rows)
 }
 
-// Insert вставляет новую сущность
-func (m *BaseMapper[T]) Insert(entity *T) error {
+// Insert вставляет новую сущность. Сгенерированный БД id возвращается
+// через RETURNING (Postgres) или LastInsertId (MySQL, SQLite) —
+// стратегию определяет диалект
+func (m *BaseMapper[T]) Insert(ctx context.Context, entity *T) error {
+	// Метки времени проставляет пакет: created_at (если нулевая) и updated_at
+	touchTimes(reflect.ValueOf(entity).Elem(), true, time.Now())
+
 	fields, values := m.getEntityData(entity)
 
-	// Нулевой ID не вставляем: его сгенерирует БД (RETURNING id)
+	// Нулевой ID не вставляем: его сгенерирует БД
 	if m.getID(entity) == 0 {
 		for i, field := range fields {
 			if field == "id" {
@@ -118,133 +176,188 @@ func (m *BaseMapper[T]) Insert(entity *T) error {
 		}
 	}
 
-	placeholders := make([]string, len(values))
-	for i := range placeholders {
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
+	ib := m.insertB().Columns(fields...).Values(values...)
+	if m.store.Dialect().UsesReturningID() {
+		ib = ib.Suffix("RETURNING id")
 	}
-
-	query := fmt.Sprintf(
-		"INSERT INTO %s (%s) VALUES (%s) RETURNING id",
-		m.table,
-		strings.Join(fields, ", "),
-		strings.Join(placeholders, ", "),
-	)
-
-	var id uint
-	err := m.db.QueryRow(query, values...).Scan(&id)
+	query, args, err := ib.ToSql()
 	if err != nil {
 		return err
 	}
 
+	var id uint
+	if m.store.Dialect().UsesReturningID() {
+		if err := m.Executor(ctx).QueryRowContext(ctx, query, args...).Scan(&id); err != nil {
+			return err
+		}
+	} else {
+		result, err := m.Executor(ctx).ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		id64, err := result.LastInsertId()
+		if err != nil {
+			return err
+		}
+		id = uint(id64)
+	}
+
 	// Устанавливаем ID через рефлексию
 	m.setID(entity, id)
-	
+
 	// Сохраняем в Identity Map
-	m.idMap.Set(m.table, id, entity)
-	
+	m.IDMap().Set(m.table, id, entity)
+
 	return nil
 }
 
 // Update обновляет сущность
-func (m *BaseMapper[T]) Update(entity *T) error {
+func (m *BaseMapper[T]) Update(ctx context.Context, entity *T) error {
 	id := m.getID(entity)
 	if id == 0 {
 		return errors.New("cannot update entity without ID")
 	}
 
-	fields, values := m.getEntityData(entity)
-	setClauses := make([]string, 0, len(fields))
-	for _, field := range fields {
-		if field != "id" {
-			setClauses = append(setClauses, fmt.Sprintf("%s = $%d", field, len(setClauses)+1))
-		}
-	}
+	// updated_at обновляет пакет
+	touchTimes(reflect.ValueOf(entity).Elem(), false, time.Now())
 
-	// Фильтруем значения, исключая ID
-	updateValues := make([]interface{}, 0, len(values)-1)
+	fields, values := m.getEntityData(entity)
+	ub := m.updateB()
 	for i, field := range fields {
 		if field != "id" {
-			updateValues = append(updateValues, values[i])
+			ub = ub.Set(field, values[i])
 		}
 	}
-	updateValues = append(updateValues, id)
-
-	query := fmt.Sprintf(
-		"UPDATE %s SET %s WHERE id = $%d",
-		m.table,
-		strings.Join(setClauses, ", "),
-		len(updateValues),
-	)
-
-	_, err := m.db.Exec(query, updateValues...)
+	query, args, err := ub.Where(sq.Eq{"id": id}).ToSql()
 	if err != nil {
+		return err
+	}
+
+	if _, err := m.Executor(ctx).ExecContext(ctx, query, args...); err != nil {
 		return err
 	}
 
 	// Обновляем в Identity Map
-	m.idMap.Set(m.table, id, entity)
-	
+	m.IDMap().Set(m.table, id, entity)
+
 	return nil
 }
 
 // Delete удаляет сущность по ID
-func (m *BaseMapper[T]) Delete(id uint) error {
-	query := fmt.Sprintf("DELETE FROM %s WHERE id = $1", m.table)
-	_, err := m.db.Exec(query, id)
+func (m *BaseMapper[T]) Delete(ctx context.Context, id uint) error {
+	query, args, err := m.deleteB().Where(sq.Eq{"id": id}).ToSql()
 	if err != nil {
 		return err
 	}
 
+	if _, err := m.Executor(ctx).ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+
 	// Удаляем из Identity Map
-	m.idMap.Remove(m.table, id)
-	
+	m.IDMap().Remove(m.table, id)
+
 	return nil
 }
 
-// GetTableName возвращает имя таблицы
-func (m *BaseMapper[T]) GetTableName() string {
-	return m.table
+// Query возвращает билдер составных SELECT-запросов к таблице;
+// благодаря встраиванию BaseMapper метод доступен и доменным мапперам
+func (m *BaseMapper[T]) Query() *QueryBuilder[T] {
+	return NewQuery(m)
 }
 
-// DB возвращает подключение к базе данных — для предметных запросов,
-// которые не покрывает BaseMapper (агрегаты, UPDATE со спецификой и т.д.)
-func (m *BaseMapper[T]) DB() *sql.DB {
-	return m.db
+// --- сканирование и рефлексия ---
+
+// scanRows сканирует строки результата в срез сущностей. Колонки
+// сопоставляются полям по именам (db-тег или имя поля в нижнем
+// регистре), поэтому порядок колонок в таблице не важен
+func (m *BaseMapper[T]) scanRows(rows *sql.Rows) ([]T, error) {
+	cols := columnNames(rows)
+	fields := structColumns(reflect.TypeOf((*T)(nil)).Elem())
+
+	var entities []T
+	for rows.Next() {
+		var entity T
+		if err := rows.Scan(scanDestinations(reflect.ValueOf(&entity).Elem(), fields, cols)...); err != nil {
+			return nil, err
+		}
+		entities = append(entities, entity)
+	}
+	return entities, rows.Err()
 }
 
-// IDMap возвращает IdentityMap маппера — чтобы доменные методы
-// могли инвалидировать кэш после прямых UPDATE/DELETE
-func (m *BaseMapper[T]) IDMap() *IdentityMap {
-	return m.idMap
+// columnNames возвращает имена колонок результата запроса
+func columnNames(rows *sql.Rows) []string {
+	cols, err := rows.Columns()
+	if err != nil {
+		// Columns у открытого результата не падает; ошибка всплывёт
+		// при сканировании — возвращаем пустой список
+		return nil
+	}
+	return cols
 }
 
-// getFields возвращает поля сущности для сканирования
-func (m *BaseMapper[T]) getFields(entity *T) []interface{} {
-	v := reflect.ValueOf(entity).Elem()
-	return scanTargets(v)
+// columnName возвращает имя колонки поля: db-тег или имя поля в нижнем
+// регистре. Второе значение — false для неэкспортируемых полей и полей
+// с db:"-" (связи, результат FindWith) — они не колонки
+func columnName(structField reflect.StructField) (string, bool) {
+	if !structField.IsExported() {
+		return "", false
+	}
+	tag := structField.Tag.Get("db")
+	if tag == "-" {
+		return "", false
+	}
+	if tag == "" {
+		tag = strings.ToLower(structField.Name)
+	}
+	return tag, true
 }
 
-// scanTargets рекурсивно собирает указатели на поля, разворачивая
-// встроенные (анонимные) структуры вроде Entity
-func scanTargets(v reflect.Value) []interface{} {
-	t := v.Type()
-	fields := make([]interface{}, 0, t.NumField())
+// structColumns сопоставляет имена колонок путям индексов полей типа
+// (через встроенные структуры). При совпадении имён колонок побеждает
+// первое по порядку объявления поле
+func structColumns(t reflect.Type) map[string][]int {
+	cols := make(map[string][]int)
+	collectColumns(t, nil, cols)
+	return cols
+}
 
+// collectColumns рекурсивно наполняет карту «колонка → путь поля»
+func collectColumns(t reflect.Type, prefix []int, cols map[string][]int) {
 	for i := 0; i < t.NumField(); i++ {
 		structField := t.Field(i)
-		field := v.Field(i)
+		path := append(append([]int{}, prefix...), i)
 
-		if structField.Anonymous && field.Kind() == reflect.Struct {
-			fields = append(fields, scanTargets(field)...)
+		if structField.Anonymous && structField.Type.Kind() == reflect.Struct {
+			collectColumns(structField.Type, path, cols)
 			continue
 		}
-		if !structField.IsExported() {
+		name, ok := columnName(structField)
+		if !ok {
 			continue
 		}
-		fields = append(fields, field.Addr().Interface())
+		if _, dup := cols[name]; !dup {
+			cols[name] = path
+		}
 	}
+}
 
-	return fields
+// scanDestinations собирает приёмники rows.Scan по именам колонок:
+// колонка без пары в структуре (например, добавленная в таблицу позже)
+// сканируется в throwaway-переменную и отбрасывается, не ломая
+// сканирование; поля структуры без колонки в результате остаются
+// нулевыми
+func scanDestinations(v reflect.Value, fields map[string][]int, cols []string) []interface{} {
+	dest := make([]interface{}, len(cols))
+	for i, name := range cols {
+		if path, ok := fields[name]; ok {
+			dest[i] = v.FieldByIndex(path).Addr().Interface()
+		} else {
+			dest[i] = new(interface{})
+		}
+	}
+	return dest
 }
 
 // getEntityData возвращает данные сущности в виде полей и значений
@@ -271,35 +384,83 @@ func collectEntityData(v reflect.Value, fields *[]string, values *[]interface{})
 			collectEntityData(field, fields, values)
 			continue
 		}
-		if !structField.IsExported() {
+		col, ok := columnName(structField)
+		if !ok {
 			continue
 		}
-
-		dbTag := structField.Tag.Get("db")
-		if dbTag != "" {
-			*fields = append(*fields, dbTag)
-		} else {
-			*fields = append(*fields, strings.ToLower(structField.Name))
-		}
+		*fields = append(*fields, col)
 		*values = append(*values, field.Interface())
 	}
 }
 
-// getID получает ID сущности через рефлексию
-func (m *BaseMapper[T]) getID(entity *T) uint {
-	v := reflect.ValueOf(entity).Elem()
-	idField := v.FieldByName("ID")
-	if idField.IsValid() && idField.Kind() == reflect.Uint {
-		return uint(idField.Uint())
+// idField находит поле сущности, отображаемое на колонку id, рекурсивно
+// во встроенных структурах; поле должно быть uint
+func idField(v reflect.Value) (reflect.Value, bool) {
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		structField := t.Field(i)
+		field := v.Field(i)
+
+		if structField.Anonymous && field.Kind() == reflect.Struct {
+			if inner, ok := idField(field); ok {
+				return inner, true
+			}
+			continue
+		}
+		col, ok := columnName(structField)
+		if !ok || col != "id" {
+			continue
+		}
+		if field.Kind() == reflect.Uint {
+			return field, true
+		}
 	}
-	return 0
+	return reflect.Value{}, false
+}
+
+// getID получает ID сущности через рефлексию: поле, отображаемое на
+// колонку id (db-тег "id" или поле ID)
+func (m *BaseMapper[T]) getID(entity *T) uint {
+	f, ok := idField(reflect.ValueOf(entity).Elem())
+	if !ok {
+		return 0
+	}
+	return uint(f.Uint())
 }
 
 // setID устанавливает ID сущности через рефлексию
 func (m *BaseMapper[T]) setID(entity *T, id uint) {
-	v := reflect.ValueOf(entity).Elem()
-	idField := v.FieldByName("ID")
-	if idField.IsValid() && idField.CanSet() && idField.Kind() == reflect.Uint {
-		idField.SetUint(uint64(id))
+	if f, ok := idField(reflect.ValueOf(entity).Elem()); ok && f.CanSet() {
+		f.SetUint(uint64(id))
+	}
+}
+
+var timeType = reflect.TypeOf(time.Time{})
+
+// touchTimes проставляет метки времени: при вставке — CreatedAt (если
+// осталась нулевой) и UpdatedAt, при обновлении — только UpdatedAt.
+// Поля ищутся рекурсивно во встроенных структурах; если их нет,
+// сущность не трогается — метки может выставлять и сам проект
+func touchTimes(v reflect.Value, withCreated bool, now time.Time) {
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		structField := t.Field(i)
+		field := v.Field(i)
+
+		if structField.Anonymous && field.Kind() == reflect.Struct {
+			touchTimes(field, withCreated, now)
+			continue
+		}
+		if !field.CanSet() || field.Type() != timeType {
+			continue
+		}
+		switch structField.Name {
+		case "UpdatedAt":
+			field.Set(reflect.ValueOf(now))
+		case "CreatedAt":
+			if withCreated && field.IsZero() {
+				field.Set(reflect.ValueOf(now))
+			}
+		}
 	}
 }

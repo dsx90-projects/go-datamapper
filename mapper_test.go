@@ -1,6 +1,7 @@
 package datamapper_test
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -45,11 +46,17 @@ func newTestDB(t *testing.T) (*sql.DB, sqlmock.Sqlmock) {
 	return db, mock
 }
 
-func newUserMapper(t *testing.T) (*datamapper.BaseMapper[User], *datamapper.IdentityMap, sqlmock.Sqlmock) {
+// newTestStore — Store на Postgres-диалекте
+func newTestStore(t *testing.T) (*datamapper.Store, sqlmock.Sqlmock) {
 	t.Helper()
 	db, mock := newTestDB(t)
-	idMap := datamapper.NewIdentityMap()
-	return datamapper.NewBaseMapper[User](db, "users", idMap), idMap, mock
+	return datamapper.NewStore(db, datamapper.Postgres), mock
+}
+
+func newUserMapper(t *testing.T) (*datamapper.BaseMapper[User], *datamapper.IdentityMap, sqlmock.Sqlmock) {
+	t.Helper()
+	store, mock := newTestStore(t)
+	return datamapper.NewBaseMapper[User](store, "users"), store.IDMap(), mock
 }
 
 func expectNoMoreQueries(t *testing.T, mock sqlmock.Sqlmock) {
@@ -61,12 +68,13 @@ func expectNoMoreQueries(t *testing.T, mock sqlmock.Sqlmock) {
 
 func TestBaseMapperFindByIDQueriesOnce(t *testing.T) {
 	mapper, _, mock := newUserMapper(t)
+	ctx := context.Background()
 
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users WHERE id = $1")).
 		WithArgs(1).
 		WillReturnRows(sqlmock.NewRows(userColumns).AddRow(userRow(1, "John", "john@example.com", 30, true)...))
 
-	first, err := mapper.FindByID(1)
+	first, err := mapper.FindByID(ctx, 1)
 	if err != nil {
 		t.Fatalf("FindByID: %v", err)
 	}
@@ -78,7 +86,7 @@ func TestBaseMapperFindByIDQueriesOnce(t *testing.T) {
 	}
 
 	// Второй вызов берёт из IdentityMap: новых SQL-ожиданий нет
-	second, err := mapper.FindByID(1)
+	second, err := mapper.FindByID(ctx, 1)
 	if err != nil {
 		t.Fatalf("FindByID из кэша: %v", err)
 	}
@@ -96,7 +104,7 @@ func TestBaseMapperFindByIDPopulatesIdentityMap(t *testing.T) {
 		WithArgs(5).
 		WillReturnRows(sqlmock.NewRows(userColumns).AddRow(userRow(5, "Alice", "alice@example.com", 25, true)...))
 
-	if _, err := mapper.FindByID(5); err != nil {
+	if _, err := mapper.FindByID(context.Background(), 5); err != nil {
 		t.Fatalf("FindByID: %v", err)
 	}
 
@@ -116,7 +124,7 @@ func TestBaseMapperFindByIDNotFound(t *testing.T) {
 		WithArgs(999).
 		WillReturnError(sql.ErrNoRows)
 
-	_, err := mapper.FindByID(999)
+	_, err := mapper.FindByID(context.Background(), 999)
 	if err == nil || err.Error() != "entity not found" {
 		t.Errorf("err = %v, ожидалось \"entity not found\"", err)
 	}
@@ -126,14 +134,14 @@ func TestBaseMapperFindByIDNotFound(t *testing.T) {
 func TestBaseMapperInsert(t *testing.T) {
 	mapper, idMap, mock := newUserMapper(t)
 
-	// Нулевой ID не входит в INSERT — его сгенерирует БД
+	// Нулевой ID не входит в INSERT — его сгенерирует БД (RETURNING id у Postgres)
 	mock.ExpectQuery(regexp.QuoteMeta(
-		"INSERT INTO users (created_at, updated_at, name, email, age, is_active) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id")).
+		"INSERT INTO users (created_at,updated_at,name,email,age,is_active) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id")).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "John Doe", "john@example.com", 30, true).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
 
 	user := &User{Name: "John Doe", Email: "john@example.com", Age: 30, IsActive: true}
-	if err := mapper.Insert(user); err != nil {
+	if err := mapper.Insert(context.Background(), user); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
 
@@ -151,13 +159,13 @@ func TestBaseMapperInsertWithExistingIDKeepsIDColumn(t *testing.T) {
 	mapper, _, mock := newUserMapper(t)
 
 	mock.ExpectQuery(regexp.QuoteMeta(
-		"INSERT INTO users (id, created_at, updated_at, name, email, age, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id")).
+		"INSERT INTO users (id,created_at,updated_at,name,email,age,is_active) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id")).
 		WithArgs(42, sqlmock.AnyArg(), sqlmock.AnyArg(), "John", "john@example.com", 30, true).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
 
 	user := &User{Name: "John", Email: "john@example.com", Age: 30, IsActive: true}
 	user.ID = 42
-	if err := mapper.Insert(user); err != nil {
+	if err := mapper.Insert(context.Background(), user); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
 	expectNoMoreQueries(t, mock)
@@ -173,7 +181,7 @@ func TestBaseMapperUpdate(t *testing.T) {
 
 	user := &User{Name: "John Smith", Email: "john@example.com", Age: 31, IsActive: true}
 	user.ID = 7
-	if err := mapper.Update(user); err != nil {
+	if err := mapper.Update(context.Background(), user); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	expectNoMoreQueries(t, mock)
@@ -182,7 +190,7 @@ func TestBaseMapperUpdate(t *testing.T) {
 func TestBaseMapperUpdateWithoutID(t *testing.T) {
 	mapper, _, mock := newUserMapper(t)
 
-	err := mapper.Update(&User{Name: "no id"})
+	err := mapper.Update(context.Background(), &User{Name: "no id"})
 	if err == nil || err.Error() != "cannot update entity without ID" {
 		t.Errorf("err = %v, ожидалось \"cannot update entity without ID\"", err)
 	}
@@ -198,7 +206,7 @@ func TestBaseMapperDelete(t *testing.T) {
 
 	idMap.Set("users", 7, &User{})
 
-	if err := mapper.Delete(7); err != nil {
+	if err := mapper.Delete(context.Background(), 7); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if _, found := idMap.Get("users", 7); found {
@@ -215,7 +223,7 @@ func TestBaseMapperFindAll(t *testing.T) {
 			AddRow(userRow(1, "John", "john@example.com", 30, true)...).
 			AddRow(userRow(2, "Alice", "alice@example.com", 25, false)...))
 
-	users, err := mapper.FindAll()
+	users, err := mapper.FindAll(context.Background())
 	if err != nil {
 		t.Fatalf("FindAll: %v", err)
 	}
@@ -234,7 +242,7 @@ func TestBaseMapperFindAllEmpty(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users")).
 		WillReturnRows(sqlmock.NewRows(userColumns))
 
-	users, err := mapper.FindAll()
+	users, err := mapper.FindAll(context.Background())
 	if err != nil {
 		t.Fatalf("FindAll: %v", err)
 	}
@@ -247,11 +255,12 @@ func TestBaseMapperFindAllEmpty(t *testing.T) {
 func TestBaseMapperFindWhere(t *testing.T) {
 	mapper, _, mock := newUserMapper(t)
 
+	// Условие пишется с ? — Postgres-диалект разложил в $1
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users WHERE age > $1")).
 		WithArgs(18).
 		WillReturnRows(sqlmock.NewRows(userColumns).AddRow(userRow(1, "John", "john@example.com", 30, true)...))
 
-	users, err := mapper.FindWhere("age > $1", 18)
+	users, err := mapper.FindWhere(context.Background(), "age > ?", 18)
 	if err != nil {
 		t.Fatalf("FindWhere: %v", err)
 	}
@@ -268,7 +277,7 @@ func TestBaseMapperDBErrorPropagates(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users")).
 		WillReturnError(dbErr)
 
-	if _, err := mapper.FindAll(); !errors.Is(err, dbErr) {
+	if _, err := mapper.FindAll(context.Background()); !errors.Is(err, dbErr) {
 		t.Errorf("ошибка БД должна пробрасываться, получено: %v", err)
 	}
 	expectNoMoreQueries(t, mock)
@@ -283,6 +292,132 @@ func TestBaseMapperGetTableName(t *testing.T) {
 
 // Проверяем, что Mapper[T] реализован указателем BaseMapper
 func TestBaseMapperImplementsMapperInterface(t *testing.T) {
-	db, _ := newTestDB(t)
-	var _ datamapper.Mapper[User] = datamapper.NewBaseMapper[User](db, "users", datamapper.NewIdentityMap())
+	store, _ := newTestStore(t)
+	var _ datamapper.Mapper[User] = datamapper.NewBaseMapper[User](store, "users")
+}
+
+// Порядок колонок результата не обязан совпадать с порядком полей
+// структуры; колонка без пары в структуре (phone) отбрасывается
+func TestScanMapsColumnsByName(t *testing.T) {
+	mapper, _, mock := newUserMapper(t)
+
+	shuffled := []string{"phone", "is_active", "email", "age", "name", "updated_at", "created_at", "id"}
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users WHERE id = $1")).
+		WithArgs(9).
+		WillReturnRows(sqlmock.NewRows(shuffled).
+			AddRow("+7 900 000-00-00", false, "john@example.com", int64(30), "John", testTime, testTime, int64(9)))
+
+	user, err := mapper.FindByID(context.Background(), 9)
+	if err != nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if user.ID != 9 || user.Name != "John" || user.Email != "john@example.com" || user.Age != 30 || user.IsActive {
+		t.Errorf("колонки сопоставлены с полями неверно: %+v", user)
+	}
+	expectNoMoreQueries(t, mock)
+}
+
+func TestBaseMapperInsertSetsTimestamps(t *testing.T) {
+	mapper, _, mock := newUserMapper(t)
+
+	mock.ExpectQuery(regexp.QuoteMeta(
+		"INSERT INTO users (created_at,updated_at,name,email,age,is_active) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id")).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "John", "john@example.com", 30, true).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(1)))
+
+	user := &User{Name: "John", Email: "john@example.com", Age: 30, IsActive: true}
+	if err := mapper.Insert(context.Background(), user); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if user.CreatedAt.IsZero() {
+		t.Error("Insert должен сам проставить created_at")
+	}
+	if user.UpdatedAt.IsZero() {
+		t.Error("Insert должен сам проставить updated_at")
+	}
+	expectNoMoreQueries(t, mock)
+}
+
+func TestBaseMapperInsertKeepsPresetCreatedAt(t *testing.T) {
+	mapper, _, mock := newUserMapper(t)
+
+	mock.ExpectQuery(regexp.QuoteMeta(
+		"INSERT INTO users (created_at,updated_at,name,email,age,is_active) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id")).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "John", "john@example.com", 30, true).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(1)))
+
+	created := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	user := &User{Name: "John", Email: "john@example.com", Age: 30, IsActive: true}
+	user.CreatedAt = created
+
+	if err := mapper.Insert(context.Background(), user); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if !user.CreatedAt.Equal(created) {
+		t.Errorf("Insert не должен перезаписывать заданную created_at: %v", user.CreatedAt)
+	}
+	if user.UpdatedAt.IsZero() {
+		t.Error("updated_at должен быть проставлен даже при заданной created_at")
+	}
+	expectNoMoreQueries(t, mock)
+}
+
+func TestBaseMapperUpdateTouchesUpdatedAtOnly(t *testing.T) {
+	mapper, _, mock := newUserMapper(t)
+
+	mock.ExpectExec(regexp.QuoteMeta(
+		"UPDATE users SET created_at = $1, updated_at = $2, name = $3, email = $4, age = $5, is_active = $6 WHERE id = $7")).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "John Smith", "john@example.com", 31, true, 7).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	user := &User{Name: "John Smith", Email: "john@example.com", Age: 31, IsActive: true}
+	user.ID = 7
+
+	if err := mapper.Update(context.Background(), user); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if user.UpdatedAt.IsZero() {
+		t.Error("Update должен сам проставить updated_at")
+	}
+	if !user.CreatedAt.IsZero() {
+		t.Error("Update не должен трогать created_at")
+	}
+	expectNoMoreQueries(t, mock)
+}
+
+// KeyedThing — сущность без встраивания Entity: колонку id отображает
+// поле с нестандартным именем через тег db:"id"
+type KeyedThing struct {
+	Key  uint   `db:"id"`
+	Name string `db:"name"`
+}
+
+// ID ищется по колонке id (db-тег), а не по имени поля ID
+func TestBaseMapperRespectsCustomIDField(t *testing.T) {
+	store, mock := newTestStore(t)
+	things := datamapper.NewBaseMapper[KeyedThing](store, "things")
+
+	mock.ExpectQuery(regexp.QuoteMeta(
+		"INSERT INTO things (name) VALUES ($1) RETURNING id")).
+		WithArgs("lamp").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
+
+	thing := &KeyedThing{Name: "lamp"}
+	if err := things.Insert(context.Background(), thing); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if thing.Key != 42 {
+		t.Errorf(`ID должен попасть в поле Key с тегом db:"id": %d`, thing.Key)
+	}
+
+	mock.ExpectExec(regexp.QuoteMeta(
+		"UPDATE things SET name = $1 WHERE id = $2")).
+		WithArgs("lamp v2", 42).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	thing.Name = "lamp v2"
+	if err := things.Update(context.Background(), thing); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	expectNoMoreQueries(t, mock)
 }

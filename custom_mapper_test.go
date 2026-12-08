@@ -5,7 +5,7 @@ package datamapper_test
 // определяет сам — в самом пакете их нет.
 
 import (
-	"database/sql"
+	"context"
 	"database/sql/driver"
 	"fmt"
 	"regexp"
@@ -32,6 +32,10 @@ type Order struct {
 	UserID uint    `db:"user_id"`
 	Amount float64 `db:"amount"`
 	Status string  `db:"status"`
+
+	// Поле-связь (db:"-"): не колонка — заполняется FindWith и не
+	// попадает в сканирование/INSERT (см. find_with_test.go)
+	Items []*OrderItem `db:"-"`
 }
 
 // --- мапперы проекта: обёртка над BaseMapper + доменные методы ---
@@ -40,63 +44,56 @@ type UserMapper struct {
 	*datamapper.BaseMapper[User]
 }
 
-func NewUserMapper(db *sql.DB, idMap *datamapper.IdentityMap) *UserMapper {
-	return &UserMapper{BaseMapper: datamapper.NewBaseMapper[User](db, "users", idMap)}
+func NewUserMapper(store *datamapper.Store) *UserMapper {
+	return &UserMapper{BaseMapper: datamapper.NewBaseMapper[User](store, "users")}
 }
 
-func (m *UserMapper) FindByEmail(email string) (*User, error) {
-	users, err := m.FindWhere("email = $1", email)
+func (m *UserMapper) FindByEmail(ctx context.Context, email string) (*User, error) {
+	user, err := m.Query().Where("email = ?", email).One(ctx) // LIMIT 1 подставляется сам
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("user with email %s: %w", email, err)
 	}
-	if len(users) == 0 {
-		return nil, fmt.Errorf("user with email %s not found", email)
-	}
-	return &users[0], nil
+	return user, nil
 }
 
-func (m *UserMapper) FindActive() ([]User, error) {
-	return m.FindWhere("is_active = $1", true)
+func (m *UserMapper) FindActive(ctx context.Context) ([]User, error) {
+	return m.FindWhere(ctx, "is_active = ?", true)
 }
 
-func (m *UserMapper) CountActive() (int, error) {
-	var count int
-	query := "SELECT COUNT(*) FROM users WHERE is_active = $1"
-	err := m.DB().QueryRow(query, true).Scan(&count)
-	if err != nil {
-		return 0, err
-	}
-	return count, nil
+func (m *UserMapper) CountActive(ctx context.Context) (int, error) {
+	return m.Query().Where("is_active = ?", true).Count(ctx)
 }
 
 type ProductMapper struct {
 	*datamapper.BaseMapper[Product]
 }
 
-func NewProductMapper(db *sql.DB, idMap *datamapper.IdentityMap) *ProductMapper {
-	return &ProductMapper{BaseMapper: datamapper.NewBaseMapper[Product](db, "products", idMap)}
+func NewProductMapper(store *datamapper.Store) *ProductMapper {
+	return &ProductMapper{BaseMapper: datamapper.NewBaseMapper[Product](store, "products")}
 }
 
-func (m *ProductMapper) FindInStock() ([]Product, error) {
-	return m.FindWhere("stock > $1", 0)
+func (m *ProductMapper) FindInStock(ctx context.Context) ([]Product, error) {
+	return m.FindWhere(ctx, "stock > ?", 0)
 }
 
-func (m *ProductMapper) FindByPriceRange(minPrice, maxPrice float64) ([]Product, error) {
-	return m.FindWhere("price BETWEEN $1 AND $2", minPrice, maxPrice)
+func (m *ProductMapper) FindByPriceRange(ctx context.Context, minPrice, maxPrice float64) ([]Product, error) {
+	return m.Query().Where("price BETWEEN ? AND ?", minPrice, maxPrice).OrderBy("price").Find(ctx)
 }
 
-func (m *ProductMapper) UpdateStock(productID uint, newStock int) error {
+// «Сырые» запросы — знание проекта, пишутся на SQL конкретного диалекта
+// (здесь Postgres: $1, $2). Инвалидация кэша — на совести метода
+func (m *ProductMapper) UpdateStock(ctx context.Context, productID uint, newStock int) error {
 	query := "UPDATE products SET stock = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2"
-	if _, err := m.DB().Exec(query, newStock, productID); err != nil {
+	if _, err := m.Executor(ctx).ExecContext(ctx, query, newStock, productID); err != nil {
 		return err
 	}
 	m.IDMap().Remove("products", productID)
 	return nil
 }
 
-func (m *ProductMapper) DecreaseStock(productID uint, quantity int) error {
+func (m *ProductMapper) DecreaseStock(ctx context.Context, productID uint, quantity int) error {
 	query := "UPDATE products SET stock = stock - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND stock >= $1"
-	result, err := m.DB().Exec(query, quantity, productID)
+	result, err := m.Executor(ctx).ExecContext(ctx, query, quantity, productID)
 	if err != nil {
 		return err
 	}
@@ -108,9 +105,9 @@ func (m *ProductMapper) DecreaseStock(productID uint, quantity int) error {
 	return nil
 }
 
-func (m *ProductMapper) IncreaseStock(productID uint, quantity int) error {
+func (m *ProductMapper) IncreaseStock(ctx context.Context, productID uint, quantity int) error {
 	query := "UPDATE products SET stock = stock + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2"
-	if _, err := m.DB().Exec(query, quantity, productID); err != nil {
+	if _, err := m.Executor(ctx).ExecContext(ctx, query, quantity, productID); err != nil {
 		return err
 	}
 	m.IDMap().Remove("products", productID)
@@ -121,31 +118,31 @@ type OrderMapper struct {
 	*datamapper.BaseMapper[Order]
 }
 
-func NewOrderMapper(db *sql.DB, idMap *datamapper.IdentityMap) *OrderMapper {
-	return &OrderMapper{BaseMapper: datamapper.NewBaseMapper[Order](db, "orders", idMap)}
+func NewOrderMapper(store *datamapper.Store) *OrderMapper {
+	return &OrderMapper{BaseMapper: datamapper.NewBaseMapper[Order](store, "orders")}
 }
 
-func (m *OrderMapper) FindByUserID(userID uint) ([]Order, error) {
-	return m.FindWhere("user_id = $1", userID)
+func (m *OrderMapper) FindByUserID(ctx context.Context, userID uint) ([]Order, error) {
+	return m.Query().Where("user_id = ?", userID).OrderBy("id").Find(ctx)
 }
 
-func (m *OrderMapper) FindPending() ([]Order, error) {
-	return m.FindWhere("status = $1", "pending")
+func (m *OrderMapper) FindPending(ctx context.Context) ([]Order, error) {
+	return m.FindWhere(ctx, "status = ?", "pending")
 }
 
-func (m *OrderMapper) UpdateStatus(orderID uint, status string) error {
+func (m *OrderMapper) UpdateStatus(ctx context.Context, orderID uint, status string) error {
 	query := "UPDATE orders SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2"
-	if _, err := m.DB().Exec(query, status, orderID); err != nil {
+	if _, err := m.Executor(ctx).ExecContext(ctx, query, status, orderID); err != nil {
 		return err
 	}
 	m.IDMap().Remove("orders", orderID)
 	return nil
 }
 
-func (m *OrderMapper) GetTotalAmountByUserID(userID uint) (float64, error) {
+func (m *OrderMapper) GetTotalAmountByUserID(ctx context.Context, userID uint) (float64, error) {
 	var total float64
 	query := "SELECT COALESCE(SUM(amount), 0) FROM orders WHERE user_id = $1"
-	err := m.DB().QueryRow(query, userID).Scan(&total)
+	err := m.Executor(ctx).QueryRowContext(ctx, query, userID).Scan(&total)
 	if err != nil {
 		return 0, err
 	}
@@ -163,32 +160,30 @@ func orderRow(id uint, userID uint, amount float64, status string) []driver.Valu
 
 func newUserDomainMapper(t *testing.T) (*UserMapper, sqlmock.Sqlmock) {
 	t.Helper()
-	db, mock := newTestDB(t)
-	return NewUserMapper(db, datamapper.NewIdentityMap()), mock
+	store, mock := newTestStore(t)
+	return NewUserMapper(store), mock
 }
 
 func newProductMapper(t *testing.T) (*ProductMapper, *datamapper.IdentityMap, sqlmock.Sqlmock) {
 	t.Helper()
-	db, mock := newTestDB(t)
-	idMap := datamapper.NewIdentityMap()
-	return NewProductMapper(db, idMap), idMap, mock
+	store, mock := newTestStore(t)
+	return NewProductMapper(store), store.IDMap(), mock
 }
 
 func newOrderMapper(t *testing.T) (*OrderMapper, *datamapper.IdentityMap, sqlmock.Sqlmock) {
 	t.Helper()
-	db, mock := newTestDB(t)
-	idMap := datamapper.NewIdentityMap()
-	return NewOrderMapper(db, idMap), idMap, mock
+	store, mock := newTestStore(t)
+	return NewOrderMapper(store), store.IDMap(), mock
 }
 
 func TestUserMapperFindByEmail(t *testing.T) {
 	mapper, mock := newUserDomainMapper(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users WHERE email = $1")).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users WHERE email = $1 LIMIT 1")).
 		WithArgs("john@example.com").
 		WillReturnRows(sqlmock.NewRows(userColumns).AddRow(userRow(1, "John", "john@example.com", 30, true)...))
 
-	user, err := mapper.FindByEmail("john@example.com")
+	user, err := mapper.FindByEmail(context.Background(), "john@example.com")
 	if err != nil {
 		t.Fatalf("FindByEmail: %v", err)
 	}
@@ -201,15 +196,15 @@ func TestUserMapperFindByEmail(t *testing.T) {
 func TestUserMapperFindByEmailNotFound(t *testing.T) {
 	mapper, mock := newUserDomainMapper(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users WHERE email = $1")).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM users WHERE email = $1 LIMIT 1")).
 		WithArgs("ghost@example.com").
 		WillReturnRows(sqlmock.NewRows(userColumns))
 
-	_, err := mapper.FindByEmail("ghost@example.com")
+	_, err := mapper.FindByEmail(context.Background(), "ghost@example.com")
 	if err == nil {
 		t.Fatal("ожидалась ошибка для несуществующего email")
 	}
-	if want := "user with email ghost@example.com not found"; err.Error() != want {
+	if want := "user with email ghost@example.com: entity not found"; err.Error() != want {
 		t.Errorf("err = %q, ожидалось %q", err.Error(), want)
 	}
 	expectNoMoreQueries(t, mock)
@@ -224,7 +219,7 @@ func TestUserMapperFindActive(t *testing.T) {
 			AddRow(userRow(1, "John", "john@example.com", 30, true)...).
 			AddRow(userRow(2, "Alice", "alice@example.com", 25, true)...))
 
-	users, err := mapper.FindActive()
+	users, err := mapper.FindActive(context.Background())
 	if err != nil {
 		t.Fatalf("FindActive: %v", err)
 	}
@@ -241,7 +236,7 @@ func TestUserMapperCountActive(t *testing.T) {
 		WithArgs(true).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(3)))
 
-	count, err := mapper.CountActive()
+	count, err := mapper.CountActive(context.Background())
 	if err != nil {
 		t.Fatalf("CountActive: %v", err)
 	}
@@ -258,11 +253,31 @@ func TestProductMapperFindInStock(t *testing.T) {
 		WithArgs(0).
 		WillReturnRows(sqlmock.NewRows(productColumns).AddRow(1, testTime, testTime, "Laptop", "Fast", 999.99, 10))
 
-	products, err := mapper.FindInStock()
+	products, err := mapper.FindInStock(context.Background())
 	if err != nil {
 		t.Fatalf("FindInStock: %v", err)
 	}
 	if len(products) != 1 || products[0].Name != "Laptop" || products[0].Price != 999.99 {
+		t.Errorf("неверный результат: %+v", products)
+	}
+	expectNoMoreQueries(t, mock)
+}
+
+func TestProductMapperFindByPriceRange(t *testing.T) {
+	mapper, _, mock := newProductMapper(t)
+
+	mock.ExpectQuery(regexp.QuoteMeta(
+		"SELECT * FROM products WHERE price BETWEEN $1 AND $2 ORDER BY price ASC")).
+		WithArgs(100.0, 1000.0).
+		WillReturnRows(sqlmock.NewRows(productColumns).
+			AddRow(1, testTime, testTime, "Laptop", "Fast", 999.99, 10).
+			AddRow(2, testTime, testTime, "Mouse", "Clicks", 199.99, 50))
+
+	products, err := mapper.FindByPriceRange(context.Background(), 100, 1000)
+	if err != nil {
+		t.Fatalf("FindByPriceRange: %v", err)
+	}
+	if len(products) != 2 || products[1].Name != "Mouse" {
 		t.Errorf("неверный результат: %+v", products)
 	}
 	expectNoMoreQueries(t, mock)
@@ -278,7 +293,7 @@ func TestProductMapperUpdateStockInvalidatesCache(t *testing.T) {
 
 	idMap.Set("products", 2, &Product{Name: "stale"})
 
-	if err := mapper.UpdateStock(2, 5); err != nil {
+	if err := mapper.UpdateStock(context.Background(), 2, 5); err != nil {
 		t.Fatalf("UpdateStock: %v", err)
 	}
 	if _, found := idMap.Get("products", 2); found {
@@ -297,7 +312,7 @@ func TestProductMapperDecreaseStock(t *testing.T) {
 
 	idMap.Set("products", 1, &Product{Name: "Laptop"})
 
-	if err := mapper.DecreaseStock(1, 2); err != nil {
+	if err := mapper.DecreaseStock(context.Background(), 1, 2); err != nil {
 		t.Fatalf("DecreaseStock: %v", err)
 	}
 	if _, found := idMap.Get("products", 1); found {
@@ -315,7 +330,7 @@ func TestProductMapperDecreaseStockInsufficient(t *testing.T) {
 		WithArgs(999, 1).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
-	err := mapper.DecreaseStock(1, 999)
+	err := mapper.DecreaseStock(context.Background(), 1, 999)
 	if err == nil {
 		t.Fatal("ожидалась ошибка при недостатке товара")
 	}
@@ -335,7 +350,7 @@ func TestProductMapperIncreaseStock(t *testing.T) {
 
 	idMap.Set("products", 1, &Product{Name: "Laptop"})
 
-	if err := mapper.IncreaseStock(1, 3); err != nil {
+	if err := mapper.IncreaseStock(context.Background(), 1, 3); err != nil {
 		t.Fatalf("IncreaseStock: %v", err)
 	}
 	if _, found := idMap.Get("products", 1); found {
@@ -347,13 +362,13 @@ func TestProductMapperIncreaseStock(t *testing.T) {
 func TestOrderMapperFindByUserID(t *testing.T) {
 	mapper, _, mock := newOrderMapper(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM orders WHERE user_id = $1")).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT * FROM orders WHERE user_id = $1 ORDER BY id ASC")).
 		WithArgs(5).
 		WillReturnRows(sqlmock.NewRows(orderColumns).
 			AddRow(orderRow(1, 5, 100.0, "pending")...).
 			AddRow(orderRow(2, 5, 50.75, "completed")...))
 
-	orders, err := mapper.FindByUserID(5)
+	orders, err := mapper.FindByUserID(context.Background(), 5)
 	if err != nil {
 		t.Fatalf("FindByUserID: %v", err)
 	}
@@ -373,7 +388,7 @@ func TestOrderMapperFindPending(t *testing.T) {
 		WithArgs("pending").
 		WillReturnRows(sqlmock.NewRows(orderColumns).AddRow(orderRow(1, 5, 100.0, "pending")...))
 
-	pending, err := mapper.FindPending()
+	pending, err := mapper.FindPending(context.Background())
 	if err != nil {
 		t.Fatalf("FindPending: %v", err)
 	}
@@ -393,7 +408,7 @@ func TestOrderMapperUpdateStatusInvalidatesCache(t *testing.T) {
 
 	idMap.Set("orders", 3, &Order{Status: "pending"})
 
-	if err := mapper.UpdateStatus(3, "completed"); err != nil {
+	if err := mapper.UpdateStatus(context.Background(), 3, "completed"); err != nil {
 		t.Fatalf("UpdateStatus: %v", err)
 	}
 	if _, found := idMap.Get("orders", 3); found {
@@ -409,7 +424,7 @@ func TestOrderMapperGetTotalAmountByUserID(t *testing.T) {
 		WithArgs(5).
 		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(150.75))
 
-	total, err := mapper.GetTotalAmountByUserID(5)
+	total, err := mapper.GetTotalAmountByUserID(context.Background(), 5)
 	if err != nil {
 		t.Fatalf("GetTotalAmountByUserID: %v", err)
 	}
