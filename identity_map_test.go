@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"test/datamapper"
+	"github.com/dsx90-projects/go-datamapper"
 )
 
 func TestIdentityMapSetGet(t *testing.T) {

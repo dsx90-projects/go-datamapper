@@ -12,7 +12,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"test/datamapper"
+	"github.com/dsx90-projects/go-datamapper"
 )
 
 func TestQueryBuilderChainedFind(t *testing.T) {

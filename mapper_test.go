@@ -11,7 +11,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"test/datamapper"
+	"github.com/dsx90-projects/go-datamapper"
 )
 
 var testTime = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)

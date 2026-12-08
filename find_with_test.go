@@ -19,7 +19,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 
-	"test/datamapper"
+	"github.com/dsx90-projects/go-datamapper"
 )
 
 // inPlaceholders собирает строку "$1,$2,..." для ожидаемого SQL
